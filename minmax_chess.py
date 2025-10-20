@@ -1,12 +1,11 @@
-# Optimized Parallel Minimax Chess AI by Kshitiz Sharma
-# Depth: Up to 10+ plies with optimization
+# Ultra-Optimized Chess AI by Kshitiz Sharma
+# Aggressive optimizations for speed
 # Requires: pip install python-chess
 import chess
 import chess.pgn
 import chess.polyglot
 import math
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from functools import lru_cache
 import time
 
 # --- Piece Values ---
@@ -19,137 +18,206 @@ PIECE_VALUES = {
     chess.KING: 20000
 }
 
-# Piece-Square Tables for positional evaluation
-PST_PAWN = [
-    0,  0,  0,  0,  0,  0,  0,  0,
-    50, 50, 50, 50, 50, 50, 50, 50,
-    10, 10, 20, 30, 30, 20, 10, 10,
-    5,  5, 10, 25, 25, 10,  5,  5,
-    0,  0,  0, 20, 20,  0,  0,  0,
-    5, -5,-10,  0,  0,-10, -5,  5,
-    5, 10, 10,-20,-20, 10, 10,  5,
-    0,  0,  0,  0,  0,  0,  0,  0
-]
-
-PST_KNIGHT = [
-    -50,-40,-30,-30,-30,-30,-40,-50,
-    -40,-20,  0,  0,  0,  0,-20,-40,
-    -30,  0, 10, 15, 15, 10,  0,-30,
-    -30,  5, 15, 20, 20, 15,  5,-30,
-    -30,  0, 15, 20, 20, 15,  0,-30,
-    -30,  5, 10, 15, 15, 10,  5,-30,
-    -40,-20,  0,  5,  5,  0,-20,-40,
-    -50,-40,-30,-30,-30,-30,-40,-50
-]
-
-# Transposition Table
+# Transposition Table with depth tracking
 transposition_table = {}
+MAX_TABLE_SIZE = 500000  # Limit memory usage
 
-# --- Enhanced Evaluation Function ---
+# --- Fast Evaluation ---
 def evaluate_board(board):
-    """Evaluate board with material + positional factors."""
-    if board.is_checkmate():
-        return -99999 if board.turn else 99999
+    """Quick material evaluation."""
+   
     if board.is_stalemate() or board.is_insufficient_material():
         return 0
     
     value = 0
-    
-    # Material evaluation
     for piece_type in PIECE_VALUES:
-        white_pieces = board.pieces(piece_type, chess.WHITE)
-        black_pieces = board.pieces(piece_type, chess.BLACK)
-        value += len(white_pieces) * PIECE_VALUES[piece_type]
-        value -= len(black_pieces) * PIECE_VALUES[piece_type]
-        
-        # Positional evaluation for pawns and knights
-        if piece_type == chess.PAWN:
-            for sq in white_pieces:
-                value += PST_PAWN[sq]
-            for sq in black_pieces:
-                value -= PST_PAWN[chess.square_mirror(sq)]
-        elif piece_type == chess.KNIGHT:
-            for sq in white_pieces:
-                value += PST_KNIGHT[sq]
-            for sq in black_pieces:
-                value -= PST_KNIGHT[chess.square_mirror(sq)]
+        value += len(board.pieces(piece_type, chess.WHITE)) * PIECE_VALUES[piece_type]
+        value -= len(board.pieces(piece_type, chess.BLACK)) * PIECE_VALUES[piece_type]
     
-    # Mobility bonus
-    board_copy = board.copy()
-    value += len(list(board.legal_moves)) * 2 if board.turn == chess.WHITE else -len(list(board.legal_moves)) * 2
+    # Small mobility bonus
+    value += len(list(board.legal_moves)) if board.turn == chess.WHITE else -len(list(board.legal_moves))
     
     return value if board.turn == chess.WHITE else -value
 
-# --- Move Ordering for Better Pruning ---
-def order_moves(board, moves):
-    """Order moves to improve alpha-beta pruning."""
-    def move_score(move):
+# --- Quiescence Search (reduce horizon effect) ---
+def quiescence_search(board, alpha, beta):
+    """Search only captures to avoid horizon effect."""
+    stand_pat = evaluate_board(board)
+    
+    if stand_pat >= beta:
+        return beta
+    if alpha < stand_pat:
+        alpha = stand_pat
+    
+    # Only search captures
+    for move in board.legal_moves:
+        if board.is_capture(move):
+            board.push(move)
+            score = -quiescence_search(board, -beta, -alpha)
+            board.pop()
+            
+            if score >= beta:
+                return beta
+            if score > alpha:
+                alpha = score
+    
+    return alpha
+
+# --- Aggressive Move Ordering ---
+def order_moves(board, moves, tt_move=None):
+    """Order moves for maximum pruning."""
+    scored_moves = []
+    
+    for move in moves:
         score = 0
-        # Captures first
+        
+        # Prioritize TT move
+        if tt_move and move == tt_move:
+            score += 10000
+        
+        # Captures with MVV-LVA
         if board.is_capture(move):
             victim = board.piece_at(move.to_square)
             attacker = board.piece_at(move.from_square)
             if victim and attacker:
-                score += 10 * PIECE_VALUES[victim.piece_type] - PIECE_VALUES[attacker.piece_type]
+                score += 1000 + 10 * PIECE_VALUES[victim.piece_type] - PIECE_VALUES[attacker.piece_type]
+        
         # Promotions
         if move.promotion:
-            score += PIECE_VALUES[move.promotion]
-        # Checks
+            score += 900
+        
+        # Checks (quick check)
         board.push(move)
         if board.is_check():
-            score += 50
+            score += 100
         board.pop()
-        return score
+        
+        scored_moves.append((score, move))
     
-    return sorted(moves, key=move_score, reverse=True)
+    scored_moves.sort(reverse=True, key=lambda x: x[0])
+    return [move for _, move in scored_moves]
 
-# --- Minimax with Alpha-Beta, Transposition Table ---
-def minimax(board, depth, alpha, beta, maximizing):
+# --- Optimized Minimax with All Enhancements ---
+def minimax(board, depth, alpha, beta, maximizing, ply_from_root=0):
+    """Minimax with alpha-beta, TT, quiescence."""
+    
     # Check transposition table
     board_hash = chess.polyglot.zobrist_hash(board)
+    tt_move = None
+    
     if board_hash in transposition_table:
-        stored_depth, stored_eval, stored_move = transposition_table[board_hash]
+        stored_depth, stored_eval, stored_move, stored_flag = transposition_table[board_hash]
         if stored_depth >= depth:
-            return stored_eval, stored_move
+            # Use stored value if depth is sufficient
+            if stored_flag == "EXACT":
+                return stored_eval, stored_move
+            elif stored_flag == "LOWERBOUND":
+                alpha = max(alpha, stored_eval)
+            elif stored_flag == "UPPERBOUND":
+                beta = min(beta, stored_eval)
+            
+            if alpha >= beta:
+                return stored_eval, stored_move
+        
+        tt_move = stored_move
     
-    if depth == 0 or board.is_game_over():
-        eval_score = evaluate_board(board)
-        return eval_score, None
+    # Terminal conditions
+    if depth == 0:
+        return quiescence_search(board, alpha, beta), None
     
-    best_move = None
+    if board.is_game_over():
+        return evaluate_board(board), None
+    
+    # Move generation and ordering
     moves = list(board.legal_moves)
-    moves = order_moves(board, moves)
+    moves = order_moves(board, moves, tt_move)
+    
+    best_move = moves[0] if moves else None
+    flag = "UPPERBOUND"
     
     if maximizing:
         max_eval = -math.inf
         for move in moves:
             board.push(move)
-            eval_score, _ = minimax(board, depth - 1, alpha, beta, False)
+            eval_score, _ = minimax(board, depth - 1, alpha, beta, False, ply_from_root + 1)
             board.pop()
+            
             if eval_score > max_eval:
                 max_eval = eval_score
                 best_move = move
+            
             alpha = max(alpha, eval_score)
             if beta <= alpha:
+                flag = "LOWERBOUND"
                 break
-        # Store in transposition table
-        transposition_table[board_hash] = (depth, max_eval, best_move)
+        
+        if max_eval > alpha:
+            flag = "EXACT"
+        
+        # Store in TT with size limit
+        if len(transposition_table) < MAX_TABLE_SIZE:
+            transposition_table[board_hash] = (depth, max_eval, best_move, flag)
+        
         return max_eval, best_move
     else:
         min_eval = math.inf
         for move in moves:
             board.push(move)
-            eval_score, _ = minimax(board, depth - 1, alpha, beta, True)
+            eval_score, _ = minimax(board, depth - 1, alpha, beta, True, ply_from_root + 1)
             board.pop()
+            
             if eval_score < min_eval:
                 min_eval = eval_score
                 best_move = move
+            
             beta = min(beta, eval_score)
             if beta <= alpha:
+                flag = "LOWERBOUND"
                 break
-        # Store in transposition table
-        transposition_table[board_hash] = (depth, min_eval, best_move)
+        
+        if min_eval < beta:
+            flag = "EXACT"
+        
+        # Store in TT with size limit
+        if len(transposition_table) < MAX_TABLE_SIZE:
+            transposition_table[board_hash] = (depth, min_eval, best_move, flag)
+        
         return min_eval, best_move
+
+# --- Iterative Deepening with Parallel Root ---
+def iterative_deepening_search(board, max_depth, num_threads=8, time_limit=30):
+    """Iterative deepening with time control."""
+    start_time = time.time()
+    best_move = None
+    best_score = 0
+    
+    for depth in range(1, max_depth + 1):
+        if time.time() - start_time > time_limit:
+            print(f"Time limit reached at depth {depth-1}")
+            break
+        
+        print(f"Searching depth {depth}...", end=" ")
+        depth_start = time.time()
+        
+        if depth <= 3:
+            # Shallow depths without parallelization
+            score, move = minimax(board, depth, -math.inf, math.inf, board.turn)
+        else:
+            # Parallel search at root for deeper levels
+            score, move = parallel_minimax(board, depth, num_threads)
+        
+        depth_time = time.time() - depth_start
+        print(f"Done in {depth_time:.2f}s (eval: {score})")
+        
+        best_move = move
+        best_score = score
+        
+        # If we found a forced mate, stop searching
+        if abs(score) > 90000:
+            print(f"Mate found at depth {depth}!")
+            break
+    
+    return best_score, best_move
 
 # --- Parallel Root Search ---
 def parallel_minimax(board, depth, num_threads=8):
@@ -162,8 +230,6 @@ def parallel_minimax(board, depth, num_threads=8):
     
     best_move = moves[0]
     best_score = -math.inf if board.turn else math.inf
-    alpha = -math.inf
-    beta = math.inf
     
     def evaluate_move(move):
         """Evaluate a single move."""
@@ -172,25 +238,25 @@ def parallel_minimax(board, depth, num_threads=8):
         score, _ = minimax(board_copy, depth - 1, -math.inf, math.inf, not board.turn)
         return move, score
     
-    # Use ThreadPoolExecutor for parallel evaluation
-    with ThreadPoolExecutor(max_workers=num_threads) as executor:
+    # Parallel evaluation
+    with ThreadPoolExecutor(max_workers=min(num_threads, len(moves))) as executor:
         futures = {executor.submit(evaluate_move, move): move for move in moves}
         
         for future in as_completed(futures):
             move, score = future.result()
             
-            if board.turn == chess.WHITE:  # Maximizing
+            if board.turn == chess.WHITE:
                 if score > best_score:
                     best_score = score
                     best_move = move
-            else:  # Minimizing
+            else:
                 if score < best_score:
                     best_score = score
                     best_move = move
     
     return best_score, best_move
 
-# --- Load Position from FEN or PGN ---
+# --- Load Position ---
 def load_position():
     choice = input("Enter 'FEN', 'PGN', or 'NEW' for new game: ").strip().upper()
     if choice == "FEN":
@@ -209,22 +275,22 @@ def load_position():
     return board
 
 # --- Get Player Move ---
-def get_player_move(board):
+def get_player_move(board, depth, num_threads):
     """Get a legal move from the player."""
     while True:
         print("\nYour turn!")
-        print("Enter move in UCI format (e.g., e2e4) or 'hint' for AI suggestion or 'quit' to exit:")
+        print("Enter move in UCI format (e.g., e2e4) or 'hint' or 'quit':")
         move_input = input("> ").strip().lower()
         
         if move_input == "quit":
             return None
         
         if move_input == "hint":
-            print("Calculating best move...")
+            print("Calculating hint (depth 5)...")
             start = time.time()
-            _, hint_move = parallel_minimax(board, 4, num_threads=4)
+            _, hint_move = iterative_deepening_search(board, 5, num_threads, time_limit=10)
             elapsed = time.time() - start
-            print(f"Suggested move: {hint_move} (calculated in {elapsed:.2f}s)")
+            print(f"Suggested move: {hint_move} ({elapsed:.2f}s)")
             continue
         
         try:
@@ -233,61 +299,61 @@ def get_player_move(board):
                 return move
             else:
                 print("Illegal move! Try again.")
-                print("Legal moves:", ", ".join([m.uci() for m in list(board.legal_moves)[:10]]), "...")
         except ValueError:
             print("Invalid format! Use UCI notation (e.g., e2e4)")
 
-# --- Main Game Loop ---
+# --- Main Game ---
 def main():
-    print("=== Optimized Parallel Chess AI by Kshitiz Sharma ===\n")
+    print("=== Ultra-Optimized Chess AI by Kshitiz Sharma ===\n")
     board = load_position()
     
-    # Choose side
     side_choice = input("\nPlay as White or Black? (W/B): ").strip().upper()
     player_is_white = side_choice != "B"
     
-    depth = int(input("Enter AI search depth (5-10 recommended, 10 for deep analysis): ").strip())
-    num_threads = int(input("Enter number of threads (4-16 recommended): ").strip())
+    max_depth = int(input("Enter max search depth (6-10 recommended): ").strip())
+    num_threads = int(input("Enter number of threads (6-10 recommended): ").strip())
+    time_limit = int(input("Enter time limit per move in seconds (10-30 recommended): ").strip())
     
-    print("\n" + "="*50)
+    print("\n" + "="*60)
     print("Game Starting!")
-    print(f"AI Settings: Depth={depth}, Threads={num_threads}")
-    print("="*50)
+    print(f"Settings: Max Depth={max_depth}, Threads={num_threads}, Time={time_limit}s")
+    print("="*60)
     
-    # Game loop
+    move_times = []
+    
     while not board.is_game_over():
-        print("\n" + "="*50)
+        print("\n" + "="*60)
         print(f"Move {board.fullmove_number} - {'White' if board.turn else 'Black'} to move")
-        print(f"Transposition table size: {len(transposition_table)}")
-        print("="*50)
+        print("="*60)
         print(board)
         print()
         
-        # Check if it's player's turn
         is_player_turn = (board.turn == chess.WHITE and player_is_white) or \
                         (board.turn == chess.BLACK and not player_is_white)
         
         if is_player_turn:
-            move = get_player_move(board)
-            if move is None:  # Player quit
+            move = get_player_move(board, max_depth, num_threads)
+            if move is None:
                 print("Game ended by player.")
                 break
         else:
             print("AI is thinking...")
             start_time = time.time()
-            score, move = parallel_minimax(board, depth, num_threads)
+            score, move = iterative_deepening_search(board, max_depth, num_threads, time_limit)
             elapsed = time.time() - start_time
-            print(f"AI plays: {move}")
-            print(f"Evaluation: {score}")
-            print(f"Time taken: {elapsed:.2f} seconds")
-            print(f"Nodes per second: ~{len(transposition_table) / max(elapsed, 0.01):.0f}")
+            move_times.append(elapsed)
+            
+            print(f"\n✓ AI plays: {move}")
+            print(f"✓ Evaluation: {score}")
+            print(f"✓ Time: {elapsed:.2f}s")
+            print(f"✓ Avg time: {sum(move_times)/len(move_times):.2f}s")
         
         board.push(move)
     
     # Game over
-    print("\n" + "="*50)
+    print("\n" + "="*60)
     print("GAME OVER")
-    print("="*50)
+    print("="*60)
     print(board)
     print()
     
@@ -298,15 +364,10 @@ def main():
         print("Stalemate! Draw.")
     elif board.is_insufficient_material():
         print("Draw by insufficient material.")
-    elif board.is_fifty_moves():
-        print("Draw by fifty-move rule.")
-    elif board.is_repetition():
-        print("Draw by repetition.")
     else:
-        print("Game ended.")
+        print("Draw.")
     
-    print(f"\nFinal position FEN: {board.fen()}")
-    print(f"Total positions analyzed: {len(transposition_table)}")
+    print(f"\nFinal FEN: {board.fen()}")
 
 if __name__ == "__main__":
     main()
